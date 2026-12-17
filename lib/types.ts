@@ -1,6 +1,41 @@
-export type Phase = "lobby" | "answering" | "reveal" | "cleared";
+export type Phase = "lobby" | "answering" | "reveal" | "voting" | "cleared";
 
-export type GameMode = "streak" | "quiz" | "night";
+export type GameMode = "streak" | "quiz" | "night" | "werewolf";
+
+export type WerewolfRole = "villager" | "werewolf";
+
+export interface PrivateRoleInfo {
+  role: WerewolfRole;
+  allyNames: string[];
+}
+
+export type WerewolfWinReason =
+  | "matched"
+  | "wolf_caught"
+  | "wolf_escaped"
+  | "wolf_left";
+
+export interface WerewolfVoteTally {
+  playerId: string;
+  nickname: string;
+  votes: number;
+  voters: string[];
+}
+
+export interface WerewolfState {
+  round: number;
+  maxRounds: number;
+  matchCount: number;
+  matchGoal: number;
+  wolfCount: number;
+  votedPlayerIds: string[];
+  winner: WerewolfRole | null;
+  winReason: WerewolfWinReason | null;
+  wolfPlayerIds: string[];
+  wolfNames: string[];
+  executedPlayerId: string | null;
+  voteTallies: WerewolfVoteTally[];
+}
 
 export interface PublicPlayer {
   id: string;
@@ -22,6 +57,10 @@ export interface RoomSettings {
   mode: GameMode;
   quizChapterIds: string[];
   nightCategoryIds: string[];
+  werewolfCategoryIds: string[];
+  werewolfMaxRounds: number;
+  werewolfMatchGoal: number;
+  werewolfWolfCount: number;
 }
 
 export interface RoomState {
@@ -41,6 +80,8 @@ export interface RoomState {
   availableCategories: QuestionCategoryInfo[];
   availableQuizChapters: QuestionCategoryInfo[];
   availableNightCategories: QuestionCategoryInfo[];
+  availableWerewolfCategories: QuestionCategoryInfo[];
+  werewolf: WerewolfState | null;
 }
 
 export type JoinResult =
@@ -62,15 +103,23 @@ export interface ClientToServerEvents {
     mode?: GameMode;
     quizChapterIds?: string[];
     nightCategoryIds?: string[];
+    werewolfCategoryIds?: string[];
+    werewolfMaxRounds?: number;
+    werewolfMatchGoal?: number;
+    werewolfWolfCount?: number;
   }) => void;
   start_game: () => void;
   submit_answer: (payload: { text: string }) => void;
   force_match: () => void;
   toggle_correct: (payload: { playerId: string }) => void;
   advance: () => void;
+  start_vote: () => void;
+  submit_vote: (payload: { targetPlayerId: string }) => void;
+  close_vote: () => void;
   restart_game: () => void;
 }
 
 export interface ServerToClientEvents {
   state: (state: RoomState) => void;
+  role: (roleInfo: PrivateRoleInfo | null) => void;
 }
