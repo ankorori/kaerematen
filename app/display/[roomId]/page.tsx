@@ -8,6 +8,7 @@ import { playMatchSound, playMismatchSound, unlockAudio } from "@/lib/sound";
 import Confetti from "@/app/components/Confetti";
 import Dismay from "@/app/components/Dismay";
 import StreakBurst from "@/app/components/StreakBurst";
+import WerewolfResult from "@/app/components/WerewolfResult";
 
 export default function DisplayPage() {
   const params = useParams<{ roomId: string }>();
@@ -59,10 +60,14 @@ export default function DisplayPage() {
   const prevPhaseRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     if (soundOn && state?.phase === "cleared" && prevPhaseRef.current !== "cleared") {
-      playMatchSound(true);
+      if (state.settings.mode === "werewolf" && state.werewolf?.winner === "werewolf") {
+        playMismatchSound();
+      } else {
+        playMatchSound(true);
+      }
     }
     prevPhaseRef.current = state?.phase;
-  }, [soundOn, state?.phase]);
+  }, [soundOn, state?.phase, state?.settings.mode, state?.werewolf?.winner]);
 
   function enableSound() {
     unlockAudio();
@@ -91,11 +96,15 @@ export default function DisplayPage() {
   const joinUrl = typeof window !== "undefined" ? `${window.location.origin}/play/${state.roomId}` : "";
   const isQuiz = state.settings.mode === "quiz";
   const isNight = state.settings.mode === "night";
+  const isWerewolf = state.settings.mode === "werewolf";
+  const werewolf = state.werewolf;
   const [categoryOptions, selectedCategoryIds] = isQuiz
     ? [state.availableQuizChapters, state.settings.quizChapterIds]
     : isNight
       ? [state.availableNightCategories, state.settings.nightCategoryIds]
-      : [state.availableCategories, state.settings.categoryIds];
+      : isWerewolf
+        ? [state.availableWerewolfCategories, state.settings.werewolfCategoryIds]
+        : [state.availableCategories, state.settings.categoryIds];
   const selectedCategoryLabels = categoryOptions
     .filter((c) => selectedCategoryIds.includes(c.id))
     .map((c) => c.label);
@@ -108,6 +117,10 @@ export default function DisplayPage() {
         <span>ルーム: {state.roomId}</span>
         {isQuiz ? (
           <span>問題 {state.questionNumber} / {state.totalQuestions}</span>
+        ) : isWerewolf && werewolf ? (
+          <span>
+            ラウンド {werewolf.round} / {werewolf.maxRounds} ・ 一致 {werewolf.matchCount} / {werewolf.matchGoal}
+          </span>
         ) : (
           <span>
             連続一致: {state.streak} / {state.goal}
@@ -123,8 +136,15 @@ export default function DisplayPage() {
           <h1>参加者を待っています</h1>
           <p className="joinurl">参加用URL: {joinUrl}</p>
           <p className="hint center">
-            {isQuiz ? "クイズモード" : isNight ? "🌙 深夜モード" : "一致モード"} / 回答時間: {state.settings.answerDurationMs / 1000}秒 /{" "}
-            {isQuiz ? "章" : "カテゴリ"}: {selectedCategoryLabels.join("、")}
+            {isQuiz
+              ? "クイズモード"
+              : isNight
+                ? "🌙 深夜モード"
+                : isWerewolf
+                  ? `🐺 一致人狼モード (目標${state.settings.werewolfMatchGoal}回一致 / 最大${state.settings.werewolfMaxRounds}問 / 人狼${werewolf?.wolfCount ?? 1}人)`
+                  : "一致モード"}{" "}
+            / 回答時間: {state.settings.answerDurationMs / 1000}秒 / {isQuiz ? "章" : "カテゴリ"}:{" "}
+            {selectedCategoryLabels.join("、")}
           </p>
           <ul className="playergrid">
             {state.players.map((p) => (
@@ -186,7 +206,31 @@ export default function DisplayPage() {
               </li>
             ))}
           </ul>
-          <p className="hint center">ホストが次の問題に進めるのを待っています…</p>
+          <p className="hint center">
+            {isWerewolf
+              ? "話し合いタイム！ホストが次の問題または投票へ進めるのを待っています…"
+              : "ホストが次の問題に進めるのを待っています…"}
+          </p>
+        </section>
+      )}
+
+      {state.phase === "voting" && isWerewolf && werewolf && (
+        <section>
+          <h1>🗳️ 人狼投票タイム！</h1>
+          <p className="hint center">
+            各自の端末から、人狼だと思う1人に投票してください（最多得票が同数の場合は追放失敗＝人狼の勝利）
+          </p>
+          <ul className="playergrid">
+            {state.players.map((p) => {
+              const voted = werewolf.votedPlayerIds.includes(p.id);
+              return (
+                <li key={p.id} className={voted ? "answered" : ""}>
+                  {p.nickname}
+                  {voted ? " ✓ 投票済み" : ""}
+                </li>
+              );
+            })}
+          </ul>
         </section>
       )}
 
@@ -204,7 +248,13 @@ export default function DisplayPage() {
         </section>
       )}
 
-      {state.phase === "cleared" && !isQuiz && (
+      {state.phase === "cleared" && isWerewolf && werewolf && (
+        <section>
+          <WerewolfResult werewolf={werewolf} players={state.players} displayMode />
+        </section>
+      )}
+
+      {state.phase === "cleared" && !isQuiz && !isWerewolf && (
         <section>
           <Confetti pieceCount={220} />
           <h1 className="matched cleared-title">クリア！ 🎉 10回連続一致達成！</h1>

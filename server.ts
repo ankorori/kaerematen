@@ -33,6 +33,9 @@ app.prepare().then(() => {
     socket.on("force_match", () => manager.handleForceMatch(socket));
     socket.on("toggle_correct", (payload) => manager.handleToggleCorrect(socket, payload));
     socket.on("advance", () => manager.handleAdvance(socket));
+    socket.on("start_vote", () => manager.handleStartVote(socket));
+    socket.on("submit_vote", (payload) => manager.handleSubmitVote(socket, payload));
+    socket.on("close_vote", () => manager.handleCloseVote(socket));
     socket.on("restart_game", () => manager.handleRestart(socket));
     socket.on("disconnect", () => manager.handleDisconnect(socket));
   });

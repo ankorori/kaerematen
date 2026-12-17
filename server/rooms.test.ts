@@ -3,7 +3,13 @@ import type { Server, Socket } from "socket.io";
 import { RoomManager } from "./rooms";
 import { NIGHT_CATEGORIES } from "../lib/nightQuestions";
 import { QUIZ_QUESTIONS } from "../lib/quizQuestions";
-import type { ClientToServerEvents, RoomState, ServerToClientEvents } from "../lib/types";
+import { WEREWOLF_CATEGORIES } from "../lib/werewolfQuestions";
+import type {
+  ClientToServerEvents,
+  PrivateRoleInfo,
+  RoomState,
+  ServerToClientEvents,
+} from "../lib/types";
 
 type AppSocket = Socket<ClientToServerEvents, ServerToClientEvents>;
 
@@ -19,13 +25,19 @@ function createFakeIo() {
   return { io, states };
 }
 
-function createFakeSocket(id: string): AppSocket {
+function createFakeSocket(id: string): AppSocket & { _roles: PrivateRoleInfo[] } {
+  const roles: PrivateRoleInfo[] = [];
   return {
     id,
     data: {},
     join: () => {},
-    emit: () => {},
-  } as unknown as AppSocket;
+    emit: (_event: string, payload?: unknown) => {
+      if (_event === "role" && payload !== null && payload !== undefined) {
+        roles.push(payload as PrivateRoleInfo);
+      }
+    },
+    _roles: roles,
+  } as unknown as AppSocket & { _roles: PrivateRoleInfo[] };
 }
 
 function join(manager: RoomManager, socket: AppSocket, roomId: string, nickname: string, hostToken?: string) {
@@ -400,5 +412,316 @@ describe("RoomManager - night mode (深夜モード)", () => {
   it("ignores unknown night category ids", () => {
     manager.handleUpdateSettings(host, { nightCategoryIds: ["not-a-category"] });
     expect(currentState().settings.nightCategoryIds).toEqual(["night-love"]);
+  });
+});
+
+describe("RoomManager - werewolf mode (一致人狼モード)", () => {
+  let manager: RoomManager;
+  let states: Map<string, RoomState>;
+  let roomId: string;
+  let hostToken: string;
+  let host: ReturnType<typeof createFakeSocket>;
+  let p2: ReturnType<typeof createFakeSocket>;
+  let p3: ReturnType<typeof createFakeSocket>;
+
+  beforeEach(() => {
+    const fake = createFakeIo();
+    manager = new RoomManager(fake.io);
+    states = fake.states;
+
+    const created = manager.createRoom();
+    roomId = created.roomId;
+    hostToken = created.hostToken;
+
+    host = createFakeSocket("host-socket");
+    p2 = createFakeSocket("p2-socket");
+    p3 = createFakeSocket("p3-socket");
+    join(manager, host, roomId, "ホスト", hostToken);
+    join(manager, p2, roomId, "プレイヤー2");
+    join(manager, p3, roomId, "プレイヤー3");
+
+    manager.handleUpdateSettings(host, {
+      mode: "werewolf",
+      werewolfCategoryIds: ["ww-daily"],
+      werewolfMaxRounds: 3,
+      werewolfMatchGoal: 2,
+      werewolfWolfCount: 1,
+    });
+  });
+
+  function currentState(): RoomState {
+    const state = states.get(roomId);
+    if (!state) throw new Error("room state missing");
+    return state;
+  }
+
+  it("refuses to start with fewer than 3 players", () => {
+    const fake = createFakeIo();
+    const mgr = new RoomManager(fake.io);
+    const created = mgr.createRoom();
+    const h = createFakeSocket("h");
+    const g = createFakeSocket("g");
+    join(mgr, h, created.roomId, "ホスト", created.hostToken);
+    join(mgr, g, created.roomId, "ゲスト");
+    mgr.handleUpdateSettings(h, { mode: "werewolf" });
+    mgr.handleStart(h);
+    expect(fake.states.get(created.roomId)!.phase).toBe("lobby");
+  });
+
+  it("assigns roles to all players on game start", () => {
+    manager.handleStart(host);
+
+    const allRoles = [host, p2, p3].map((s) => s._roles[s._roles.length - 1]);
+    expect(allRoles.every((r) => r !== undefined)).toBe(true);
+    const wolves = allRoles.filter((r) => r.role === "werewolf");
+    const villagers = allRoles.filter((r) => r.role === "villager");
+    expect(wolves).toHaveLength(1);
+    expect(villagers).toHaveLength(2);
+  });
+
+  it("asks questions from the selected werewolf categories", () => {
+    const dailyQuestions = WEREWOLF_CATEGORIES.find((c) => c.id === "ww-daily")!.questions;
+    manager.handleStart(host);
+    expect(dailyQuestions).toContain(currentState().currentQuestion);
+  });
+
+  it("tracks match count correctly when answers match", () => {
+    manager.handleStart(host);
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "犬" });
+    manager.handleSubmit(p3, { text: "犬" });
+
+    const state = currentState();
+    expect(state.phase).toBe("reveal");
+    expect(state.lastResult?.matched).toBe(true);
+    expect(state.werewolf?.matchCount).toBe(1);
+  });
+
+  it("does not increment match count on mismatch", () => {
+    manager.handleStart(host);
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "猫" });
+    manager.handleSubmit(p3, { text: "犬" });
+
+    const state = currentState();
+    expect(state.lastResult?.matched).toBe(false);
+    expect(state.werewolf?.matchCount).toBe(0);
+  });
+
+  it("declares villager victory when match goal is reached", () => {
+    manager.handleStart(host);
+
+    // round 1: match
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "犬" });
+    manager.handleSubmit(p3, { text: "犬" });
+    expect(currentState().werewolf?.matchCount).toBe(1);
+    manager.handleAdvance(host);
+
+    // round 2: match → goal reached (goal is 2)
+    manager.handleSubmit(host, { text: "猫" });
+    manager.handleSubmit(p2, { text: "猫" });
+    manager.handleSubmit(p3, { text: "猫" });
+
+    const state = currentState();
+    expect(state.phase).toBe("cleared");
+    expect(state.werewolf?.winner).toBe("villager");
+    expect(state.werewolf?.winReason).toBe("matched");
+  });
+
+  it("allows force_match and counts it toward the werewolf match goal", () => {
+    manager.handleStart(host);
+
+    // mismatch
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "猫" });
+    manager.handleSubmit(p3, { text: "犬" });
+    expect(currentState().werewolf?.matchCount).toBe(0);
+
+    // force it
+    manager.handleForceMatch(host);
+    expect(currentState().werewolf?.matchCount).toBe(1);
+    expect(currentState().lastResult?.forced).toBe(true);
+  });
+
+  it("transitions to voting phase when host triggers start_vote", () => {
+    manager.handleStart(host);
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "猫" });
+    manager.handleSubmit(p3, { text: "犬" });
+
+    manager.handleStartVote(host);
+
+    const state = currentState();
+    expect(state.phase).toBe("voting");
+    expect(state.werewolf?.votedPlayerIds).toEqual([]);
+  });
+
+  it("auto-advances to voting when all rounds are exhausted via advance", () => {
+    manager.handleStart(host);
+
+    for (let r = 0; r < 3; r++) {
+      manager.handleSubmit(host, { text: "犬" });
+      manager.handleSubmit(p2, { text: "猫" });
+      manager.handleSubmit(p3, { text: "犬" });
+      if (r < 2) manager.handleAdvance(host);
+    }
+    // last round done, advance should go to voting
+    manager.handleAdvance(host);
+    expect(currentState().phase).toBe("voting");
+  });
+
+  it("declares villager win when the wolf is correctly voted out", () => {
+    manager.handleStart(host);
+
+    // find who the wolf is
+    const allRoles = [host, p2, p3].map((s) => ({
+      socket: s,
+      role: s._roles[s._roles.length - 1],
+    }));
+    const wolfSocket = allRoles.find((r) => r.role.role === "werewolf")!.socket;
+    const wolfId = wolfSocket.id;
+
+    // play one round
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "猫" });
+    manager.handleSubmit(p3, { text: "犬" });
+
+    // go to voting
+    manager.handleStartVote(host);
+    expect(currentState().phase).toBe("voting");
+
+    // everyone votes for the wolf
+    for (const s of [host, p2, p3]) {
+      if (s.id !== wolfId) {
+        manager.handleSubmitVote(s as AppSocket, { targetPlayerId: wolfId });
+      } else {
+        // wolf votes for someone else
+        const otherId = [host, p2, p3].find((x) => x.id !== wolfId)!.id;
+        manager.handleSubmitVote(s as AppSocket, { targetPlayerId: otherId });
+      }
+    }
+
+    const state = currentState();
+    expect(state.phase).toBe("cleared");
+    expect(state.werewolf?.winner).toBe("villager");
+    expect(state.werewolf?.winReason).toBe("wolf_caught");
+    expect(state.werewolf?.executedPlayerId).toBe(wolfId);
+    expect(state.werewolf?.wolfPlayerIds).toContain(wolfId);
+  });
+
+  it("declares werewolf win when the vote is a tie", () => {
+    manager.handleStart(host);
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "猫" });
+    manager.handleSubmit(p3, { text: "犬" });
+
+    manager.handleStartVote(host);
+
+    // create a tie: each votes for a different person (3 players → 3-way split)
+    manager.handleSubmitVote(host, { targetPlayerId: "p2-socket" });
+    manager.handleSubmitVote(p2 as AppSocket, { targetPlayerId: "p3-socket" });
+    manager.handleSubmitVote(p3 as AppSocket, { targetPlayerId: "host-socket" });
+
+    const state = currentState();
+    expect(state.phase).toBe("cleared");
+    expect(state.werewolf?.winner).toBe("werewolf");
+    expect(state.werewolf?.winReason).toBe("wolf_escaped");
+    expect(state.werewolf?.executedPlayerId).toBeNull();
+  });
+
+  it("allows host to close vote early", () => {
+    manager.handleStart(host);
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "猫" });
+    manager.handleSubmit(p3, { text: "犬" });
+    manager.handleStartVote(host);
+
+    // only 2 out of 3 vote
+    manager.handleSubmitVote(host, { targetPlayerId: "p2-socket" });
+    manager.handleSubmitVote(p2 as AppSocket, { targetPlayerId: "p2-socket" });
+
+    // host closes
+    manager.handleCloseVote(host);
+
+    const state = currentState();
+    expect(state.phase).toBe("cleared");
+    // p2 got 2 votes, should be executed
+    expect(state.werewolf?.executedPlayerId).toBe("p2-socket");
+  });
+
+  it("hides wolf identities until game is over", () => {
+    manager.handleStart(host);
+
+    const state = currentState();
+    expect(state.werewolf?.wolfPlayerIds).toEqual([]);
+    expect(state.werewolf?.wolfNames).toEqual([]);
+  });
+
+  it("reveals wolf identities when game ends", () => {
+    manager.handleStart(host);
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "犬" });
+    manager.handleSubmit(p3, { text: "犬" });
+    manager.handleAdvance(host);
+    manager.handleSubmit(host, { text: "猫" });
+    manager.handleSubmit(p2, { text: "猫" });
+    manager.handleSubmit(p3, { text: "猫" });
+
+    // game cleared by reaching match goal
+    const state = currentState();
+    expect(state.phase).toBe("cleared");
+    expect(state.werewolf?.wolfPlayerIds.length).toBeGreaterThan(0);
+    expect(state.werewolf?.wolfNames.length).toBeGreaterThan(0);
+  });
+
+  it("declares villager win if wolf disconnects mid-game", () => {
+    manager.handleStart(host);
+
+    const allRoles = [host, p2, p3].map((s) => ({
+      socket: s,
+      role: s._roles[s._roles.length - 1],
+    }));
+    const wolfSocket = allRoles.find((r) => r.role.role === "werewolf")!.socket;
+
+    manager.handleDisconnect(wolfSocket as AppSocket);
+
+    const state = currentState();
+    expect(state.phase).toBe("cleared");
+    expect(state.werewolf?.winner).toBe("villager");
+    expect(state.werewolf?.winReason).toBe("wolf_left");
+  });
+
+  it("clears roles on restart", () => {
+    manager.handleStart(host);
+    expect(host._roles.length).toBeGreaterThan(0);
+
+    manager.handleRestart(host);
+
+    const state = currentState();
+    expect(state.phase).toBe("lobby");
+    // mode is still werewolf so werewolf state is present but reset
+    expect(state.werewolf?.matchCount).toBe(0);
+    expect(state.werewolf?.winner).toBeNull();
+    expect(state.werewolf?.wolfPlayerIds).toEqual([]);
+  });
+
+  it("prevents self-voting", () => {
+    manager.handleStart(host);
+    manager.handleSubmit(host, { text: "犬" });
+    manager.handleSubmit(p2, { text: "犬" });
+    manager.handleSubmit(p3, { text: "犬" });
+    manager.handleStartVote(host);
+
+    manager.handleSubmitVote(host, { targetPlayerId: "host-socket" });
+    expect(currentState().werewolf?.votedPlayerIds).toEqual([]);
+  });
+
+  it("exposes werewolf settings in room state", () => {
+    const state = currentState();
+    expect(state.settings.werewolfMaxRounds).toBe(3);
+    expect(state.settings.werewolfMatchGoal).toBe(2);
+    expect(state.settings.werewolfWolfCount).toBe(1);
+    expect(state.availableWerewolfCategories.length).toBeGreaterThan(0);
   });
 });
